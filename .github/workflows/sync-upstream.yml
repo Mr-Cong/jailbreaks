@@ -1,0 +1,61 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync from upstream
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+          UPSTREAM_REPO: togg53192-cmd/jailbreaks
+          BRANCH: main
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${BRANCH}"
+          ahead=$(git rev-list --count "upstream/${BRANCH}..HEAD")
+          behind=$(git rev-list --count "HEAD..upstream/${BRANCH}")
+          echo "Fork is ${ahead} commit(s) ahead, ${behind} commit(s) behind ${UPSTREAM_REPO}@${BRANCH}."
+          if [ "${behind}" -eq 0 ]; then
+            echo 'Already up to date.'
+            exit 0
+          fi
+          changed_workflows=$(git diff --name-only HEAD "upstream/${BRANCH}" -- .github/workflows || true)
+          if [ -n "${changed_workflows}" ] && [ "${HAS_SYNC_TOKEN}" != "true" ]; then
+            echo "Upstream changed workflow files: ${changed_workflows}"
+            gh issue create --title 'Upstream sync needs a manual Sync fork' --body "Upstream ${UPSTREAM_REPO}@${BRANCH} is ${behind} commit(s) ahead and includes changes to workflow files (${changed_workflows}), which the default Actions token cannot push. Click Sync fork > Update branch on the repository home page to sync once, or add a SYNC_TOKEN secret (a PAT with repo and workflow scopes) to automate this case too." || true
+            exit 1
+          fi
+          if [ "${ahead}" -eq 0 ]; then
+            git merge --ff-only "upstream/${BRANCH}"
+          elif ! git merge --no-edit "upstream/${BRANCH}"; then
+            git merge --abort || true
+            gh issue create --title 'Upstream sync needs attention' --body "Automatic sync from ${UPSTREAM_REPO}@${BRANCH} hit a merge conflict (fork is ${ahead} ahead, ${behind} behind). Please resolve manually, then re-run the Sync upstream workflow." || true
+            exit 1
+          fi
+          if ! git push origin "HEAD:${BRANCH}"; then
+            gh issue create --title 'Upstream sync push failed' --body "Sync from ${UPSTREAM_REPO}@${BRANCH} merged locally but the push was rejected. This usually means the update touches workflow files and needs a manual Sync fork or a SYNC_TOKEN secret with workflow scope." || true
+            exit 1
+          fi
